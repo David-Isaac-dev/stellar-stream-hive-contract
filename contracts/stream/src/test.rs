@@ -2056,3 +2056,485 @@ fn test_withdraw_max_with_positive_amount_publishes_exactly_one_event() {
         .to_xdr(&ctx.env, &ctx.stream.address),
     );
 }
+
+// ---------------------------------------------------------------------
+// Admin event actor attribution (#390), vault binding preservation (#389),
+// stream ID progression across pause cycles (#388), and paused payouts (#387)
+// ---------------------------------------------------------------------
+
+/// #390 — administrator events (`Pause`, `Unpause`, `AdminTransfer`) record
+/// the initiating administrator address as the actor across successive admin
+/// rotations and self-transfers.
+#[test]
+fn test_admin_events_record_initiating_admin_actor() {
+    use crate::events;
+    use soroban_sdk::{testutils::Events as _, vec, Event as _, IntoVal as _, Symbol, Val, Vec};
+
+    let ctx = setup();
+    let initial_admin = ctx.admin.clone();
+    let successor_admin = Address::generate(&ctx.env);
+    let final_admin = Address::generate(&ctx.env);
+
+    assert_ne!(initial_admin, successor_admin);
+    assert_ne!(successor_admin, final_admin);
+    assert_ne!(initial_admin, final_admin);
+
+    // 1. Pause by initial_admin records initial_admin.
+    ctx.stream.pause();
+    let emitted = ctx
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&ctx.stream.address);
+    let pause_topics: Vec<Val> = vec![&ctx.env, Symbol::new(&ctx.env, "pause").into_val(&ctx.env)];
+    let pause_data: Val =
+        vec![&ctx.env, initial_admin.clone().into_val(&ctx.env)].into_val(&ctx.env);
+    assert_eq!(
+        emitted,
+        vec![&ctx.env, (ctx.stream.address.clone(), pause_topics, pause_data)]
+    );
+    assert_eq!(
+        emitted,
+        [events::Pause {
+            admin: initial_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+    assert_ne!(
+        emitted,
+        [events::Pause {
+            admin: successor_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+
+    // 2. Unpause by initial_admin records initial_admin.
+    ctx.stream.unpause();
+    let emitted = ctx
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&ctx.stream.address);
+    let unpause_topics: Vec<Val> =
+        vec![&ctx.env, Symbol::new(&ctx.env, "unpause").into_val(&ctx.env)];
+    let unpause_data: Val =
+        vec![&ctx.env, initial_admin.clone().into_val(&ctx.env)].into_val(&ctx.env);
+    assert_eq!(
+        emitted,
+        vec![
+            &ctx.env,
+            (ctx.stream.address.clone(), unpause_topics, unpause_data)
+        ]
+    );
+    assert_eq!(
+        emitted,
+        [events::Unpause {
+            admin: initial_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+    assert_ne!(
+        emitted,
+        [events::Unpause {
+            admin: successor_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+
+    // 3. Transfer initial_admin -> successor_admin records initial_admin as previous_admin.
+    ctx.stream.transfer_admin(&successor_admin);
+    assert_eq!(ctx.stream.get_admin(), successor_admin);
+    let emitted = ctx
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&ctx.stream.address);
+    let transfer_topics: Vec<Val> = vec![
+        &ctx.env,
+        Symbol::new(&ctx.env, "admin_transfer").into_val(&ctx.env),
+    ];
+    let transfer_data: Val = vec![
+        &ctx.env,
+        initial_admin.clone().into_val(&ctx.env),
+        successor_admin.clone().into_val(&ctx.env),
+    ]
+    .into_val(&ctx.env);
+    assert_eq!(
+        emitted,
+        vec![
+            &ctx.env,
+            (ctx.stream.address.clone(), transfer_topics, transfer_data)
+        ]
+    );
+    assert_eq!(
+        emitted,
+        [events::AdminTransfer {
+            previous_admin: initial_admin.clone(),
+            new_admin: successor_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+    assert_ne!(
+        emitted,
+        [events::AdminTransfer {
+            previous_admin: successor_admin.clone(),
+            new_admin: initial_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+
+    // 4. Pause & unpause by successor_admin now record successor_admin (not initial_admin).
+    ctx.stream.pause();
+    let emitted = ctx
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&ctx.stream.address);
+    assert_eq!(
+        emitted,
+        [events::Pause {
+            admin: successor_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+    assert_ne!(
+        emitted,
+        [events::Pause {
+            admin: initial_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+
+    ctx.stream.unpause();
+    let emitted = ctx
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&ctx.stream.address);
+    assert_eq!(
+        emitted,
+        [events::Unpause {
+            admin: successor_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+    assert_ne!(
+        emitted,
+        [events::Unpause {
+            admin: initial_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+
+    // 5. Transfer successor_admin -> final_admin records successor_admin as previous_admin.
+    ctx.stream.transfer_admin(&final_admin);
+    assert_eq!(ctx.stream.get_admin(), final_admin);
+    let emitted = ctx
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&ctx.stream.address);
+    assert_eq!(
+        emitted,
+        [events::AdminTransfer {
+            previous_admin: successor_admin.clone(),
+            new_admin: final_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+    assert_ne!(
+        emitted,
+        [events::AdminTransfer {
+            previous_admin: initial_admin.clone(),
+            new_admin: final_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+
+    // 6. Pause and self-transfer by final_admin record final_admin.
+    ctx.stream.pause();
+    let emitted = ctx
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&ctx.stream.address);
+    assert_eq!(
+        emitted,
+        [events::Pause {
+            admin: final_admin.clone(),
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+    assert_ne!(
+        emitted,
+        [events::Pause {
+            admin: initial_admin,
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+    assert_ne!(
+        emitted,
+        [events::Pause {
+            admin: successor_admin,
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+
+    ctx.stream.transfer_admin(&final_admin);
+    assert_eq!(ctx.stream.get_admin(), final_admin);
+    let emitted = ctx
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&ctx.stream.address);
+    assert_eq!(
+        emitted,
+        [events::AdminTransfer {
+            previous_admin: final_admin.clone(),
+            new_admin: final_admin,
+        }
+        .to_xdr(&ctx.env, &ctx.stream.address)]
+    );
+}
+
+/// #389 — pause/unpause cycles and admin transfers leave the initialized
+/// Vault contract binding unchanged.
+#[test]
+fn test_vault_binding_preserved_across_pause_cycle_and_admin_ops() {
+    let ctx = setup();
+    let initial_vault = ctx.stream.get_vault();
+    assert_eq!(initial_vault, ctx.vault.address);
+
+    let id = create_default_stream(&ctx, true);
+    assert_eq!(ctx.stream.get_vault(), initial_vault);
+
+    // Pause cycle with a rejected create and a withdrawal while paused.
+    ctx.stream.pause();
+    assert!(ctx.stream.is_paused());
+    assert_eq!(try_create(&ctx), Err(StreamError::Paused));
+    assert_eq!(ctx.stream.get_vault(), initial_vault);
+
+    set_ledger(&ctx, START + (END - START) / 2);
+    ctx.stream.withdraw(&ctx.recipient, &id, &(AMOUNT / 4));
+    assert_eq!(ctx.stream.get_vault(), initial_vault);
+
+    ctx.stream.unpause();
+    assert!(!ctx.stream.is_paused());
+    assert_eq!(ctx.stream.get_vault(), initial_vault);
+
+    // Transfer admin and run a second pause/unpause cycle.
+    let new_admin = Address::generate(&ctx.env);
+    ctx.stream.transfer_admin(&new_admin);
+    assert_eq!(ctx.stream.get_admin(), new_admin);
+    assert_eq!(ctx.stream.get_vault(), initial_vault);
+
+    ctx.stream.pause();
+    assert!(ctx.stream.is_paused());
+    assert_eq!(ctx.stream.get_vault(), initial_vault);
+
+    ctx.stream.unpause();
+    assert!(!ctx.stream.is_paused());
+    assert_eq!(ctx.stream.get_vault(), initial_vault);
+
+    let id2 = create_default_stream(&ctx, false);
+    assert_eq!(id2, 2);
+    assert_eq!(ctx.stream.get_vault(), initial_vault);
+    assert_eq!(ctx.stream.get_vault(), ctx.vault.address);
+}
+
+/// #388 — unpausing restores stream creation while preserving pre-pause
+/// stream records and continuing stream IDs monotonically without resetting
+/// or colliding (and rejected creates while paused do not consume IDs).
+#[test]
+fn test_unpause_restores_creation_without_resetting_stream_ids() {
+    let ctx = setup();
+
+    let id1 = create_default_stream(&ctx, true);
+    let id2 = create_default_stream(&ctx, false);
+    assert_eq!(id1, 1);
+    assert_eq!(id2, 2);
+
+    let pre_pause_1 = ctx.stream.get_stream(&id1);
+    let pre_pause_2 = ctx.stream.get_stream(&id2);
+
+    // Pause blocks creation and does not allocate an id or alter existing counts.
+    ctx.stream.pause();
+    assert!(ctx.stream.is_paused());
+    assert_eq!(try_create(&ctx), Err(StreamError::Paused));
+    assert_eq!(
+        ctx.stream.try_get_stream(&3),
+        Err(Ok(StreamError::StreamNotFound))
+    );
+    assert_eq!(ctx.stream.count_streams_by_sender(&ctx.sender), 2);
+    assert_eq!(ctx.stream.count_streams_by_recipient(&ctx.recipient), 2);
+
+    // Unpause restores creation and continues IDs monotonically.
+    ctx.stream.unpause();
+    assert!(!ctx.stream.is_paused());
+
+    let id3 = create_default_stream(&ctx, true);
+    let id4 = create_default_stream(&ctx, false);
+    assert_eq!(id3, 3);
+    assert_eq!(id4, 4);
+    assert!(id1 < id2 && id2 < id3 && id3 < id4);
+
+    // Pre-pause records remain completely intact.
+    assert_eq!(ctx.stream.get_stream(&id1), pre_pause_1);
+    assert_eq!(ctx.stream.get_stream(&id2), pre_pause_2);
+
+    // New records carry the newly assigned IDs and appear in order in both indexes.
+    assert_eq!(ctx.stream.get_stream(&id3).id, id3);
+    assert_eq!(ctx.stream.get_stream(&id4).id, id4);
+    assert_eq!(ctx.stream.count_streams_by_sender(&ctx.sender), 4);
+    assert_eq!(ctx.stream.count_streams_by_recipient(&ctx.recipient), 4);
+
+    let by_sender = ctx.stream.get_streams_by_sender(&ctx.sender);
+    let by_recipient = ctx.stream.get_streams_by_recipient(&ctx.recipient);
+    assert_eq!(by_sender.len(), 4);
+    assert_eq!(by_recipient.len(), 4);
+    for (i, expected_id) in [id1, id2, id3, id4].into_iter().enumerate() {
+        assert_eq!(by_sender.get(i as u32).unwrap().id, expected_id);
+        assert_eq!(by_recipient.get(i as u32).unwrap().id, expected_id);
+    }
+}
+
+/// #387 — while new stream creation is paused, authorized withdrawals and
+/// cancellations on distinct existing active streams continue to settle
+/// accurately with expected payouts, refunds, balances, and statuses.
+#[test]
+fn test_withdraw_and_cancel_on_distinct_streams_succeed_while_paused() {
+    let ctx = setup();
+    let supply = AMOUNT * 10;
+
+    let withdraw_stream_id = create_default_stream(&ctx, true);
+    let cancel_stream_id = create_default_stream(&ctx, true);
+    let sender_after_creates = supply - AMOUNT * 2;
+    assert_eq!(ctx.token.balance(&ctx.sender), sender_after_creates);
+    assert_eq!(ctx.token.balance(&ctx.recipient), 0);
+    assert_eq!(ctx.token.balance(&ctx.vault.address), AMOUNT * 2);
+
+    // Advance to midpoint so both streams are Active with AMOUNT / 2 accrued.
+    let midpoint = START + (END - START) / 2;
+    set_ledger(&ctx, midpoint);
+    assert_eq!(
+        ctx.stream.get_status(&withdraw_stream_id),
+        StreamStatus::Active
+    );
+    assert_eq!(
+        ctx.stream.get_status(&cancel_stream_id),
+        StreamStatus::Active
+    );
+
+    ctx.stream.pause();
+    assert!(ctx.stream.is_paused());
+    assert_eq!(try_create(&ctx), Err(StreamError::Paused));
+
+    // 1. Authorized withdrawal on stream 1 while paused.
+    let withdraw_amt = AMOUNT / 4;
+    ctx.stream
+        .withdraw(&ctx.recipient, &withdraw_stream_id, &withdraw_amt);
+    let withdraw_auths = ctx.env.auths();
+    assert_eq!(withdraw_auths.len(), 1);
+    assert_eq!(withdraw_auths[0].0, ctx.recipient);
+
+    assert_eq!(ctx.token.balance(&ctx.recipient), withdraw_amt);
+    assert_eq!(
+        ctx.stream.get_stream(&withdraw_stream_id).withdrawn,
+        withdraw_amt
+    );
+    assert_eq!(
+        ctx.stream.withdrawable_amount(&withdraw_stream_id),
+        AMOUNT / 2 - withdraw_amt
+    );
+    assert_eq!(
+        ctx.stream.get_status(&withdraw_stream_id),
+        StreamStatus::Active
+    );
+    assert_eq!(
+        ctx.vault.balance_of_stream(&withdraw_stream_id),
+        AMOUNT - withdraw_amt
+    );
+    // Stream 2 is unaffected.
+    assert_eq!(ctx.stream.get_stream(&cancel_stream_id).withdrawn, 0);
+    assert_eq!(
+        ctx.stream.get_status(&cancel_stream_id),
+        StreamStatus::Active
+    );
+    assert_eq!(ctx.vault.balance_of_stream(&cancel_stream_id), AMOUNT);
+
+    // 2. Authorized cancellation on stream 2 while paused.
+    ctx.stream.cancel_stream(&ctx.sender, &cancel_stream_id);
+    let cancel_auths = ctx.env.auths();
+    assert_eq!(cancel_auths.len(), 1);
+    assert_eq!(cancel_auths[0].0, ctx.sender);
+
+    let expected_refund = AMOUNT - AMOUNT / 2;
+    assert_eq!(
+        ctx.token.balance(&ctx.sender),
+        sender_after_creates + expected_refund
+    );
+    assert_eq!(
+        ctx.stream.get_status(&cancel_stream_id),
+        StreamStatus::Cancelled
+    );
+    assert_eq!(
+        ctx.stream.get_stream(&cancel_stream_id).cancelled_at_ledger,
+        midpoint
+    );
+    assert_eq!(ctx.stream.streamed_amount(&cancel_stream_id), AMOUNT / 2);
+    assert_eq!(
+        ctx.stream.withdrawable_amount(&cancel_stream_id),
+        AMOUNT / 2
+    );
+    assert_eq!(ctx.vault.balance_of_stream(&cancel_stream_id), AMOUNT / 2);
+
+    // Stream 1 remains Active with its withdrawal preserved.
+    assert_eq!(
+        ctx.stream.get_status(&withdraw_stream_id),
+        StreamStatus::Active
+    );
+    assert_eq!(
+        ctx.stream.get_stream(&withdraw_stream_id).withdrawn,
+        withdraw_amt
+    );
+    assert_eq!(
+        ctx.stream.withdrawable_amount(&withdraw_stream_id),
+        AMOUNT / 2 - withdraw_amt
+    );
+    assert_eq!(
+        ctx.vault.balance_of_stream(&withdraw_stream_id),
+        AMOUNT - withdraw_amt
+    );
+    assert!(ctx.stream.is_paused());
+    assert_eq!(
+        ctx.token.balance(&ctx.sender)
+            + ctx.token.balance(&ctx.recipient)
+            + ctx.token.balance(&ctx.vault.address),
+        supply
+    );
+
+    // 3. Recipient settles the frozen share on the cancelled stream while still paused.
+    let frozen_payout = ctx.stream.withdraw_max(&ctx.recipient, &cancel_stream_id);
+    assert_eq!(frozen_payout, AMOUNT / 2);
+    assert_eq!(
+        ctx.token.balance(&ctx.recipient),
+        withdraw_amt + AMOUNT / 2
+    );
+    assert_eq!(ctx.vault.balance_of_stream(&cancel_stream_id), 0);
+    assert_eq!(ctx.stream.withdrawable_amount(&cancel_stream_id), 0);
+    assert_eq!(
+        ctx.stream.get_status(&cancel_stream_id),
+        StreamStatus::Cancelled
+    );
+    assert_eq!(
+        ctx.stream.get_status(&withdraw_stream_id),
+        StreamStatus::Active
+    );
+    assert!(ctx.stream.is_paused());
+    assert_eq!(
+        ctx.token.balance(&ctx.sender)
+            + ctx.token.balance(&ctx.recipient)
+            + ctx.token.balance(&ctx.vault.address),
+        supply
+    );
+}
