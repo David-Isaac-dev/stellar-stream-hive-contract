@@ -2433,3 +2433,74 @@ fn test_counts_stay_isolated_when_one_wallet_has_both_roles() {
         assert_eq!(s.recipient, dual_role, "stream {rid} must have dual_role as recipient");
     }
 }
+
+#[test]
+fn test_getters_match_streaming_formula_at_known_checkpoints() {
+    let ctx = setup();
+    let id = create_default_stream(&ctx, true);
+    for (ledger, expected) in [(START + 100, AMOUNT / 10), (START + 500, AMOUNT / 2), (END, AMOUNT)] {
+        set_ledger(&ctx, ledger);
+        assert_eq!(ctx.stream.streamed_amount(&id), expected);
+        assert_eq!(ctx.stream.withdrawable_amount(&id), expected);
+    }
+}
+
+#[test]
+fn test_overlapping_schedules_from_same_sender_are_independent() {
+    let ctx = setup();
+    let first = create_default_stream(&ctx, true);
+    let second = ctx.stream.create_stream(
+        &ctx.sender,
+        &ctx.recipient,
+        &ctx.token_address,
+        &AMOUNT,
+        &(START + 100),
+        &(END + 100),
+        &(START + 100),
+        &true,
+    );
+    set_ledger(&ctx, START + 500);
+    assert_eq!(ctx.stream.streamed_amount(&first), AMOUNT / 2);
+    assert_eq!(ctx.stream.streamed_amount(&second), AMOUNT * 4 / 10);
+    assert_eq!(ctx.stream.get_stream(&first).start_ledger, START);
+    assert_eq!(ctx.stream.get_stream(&second).start_ledger, START + 100);
+}
+
+#[test]
+fn test_created_stream_preserves_public_input_fields() {
+    let ctx = setup();
+    let amount = 765_432i128;
+    let start = START + 5;
+    let end = END + 20;
+    let cliff = START + 50;
+    let id = ctx.stream.create_stream(
+        &ctx.sender, &ctx.recipient, &ctx.token_address, &amount, &start, &end, &cliff, &true,
+    );
+    let record = ctx.stream.get_stream(&id);
+    assert_eq!(record.sender, ctx.sender);
+    assert_eq!(record.recipient, ctx.recipient);
+    assert_eq!(record.token, ctx.token_address);
+    assert_eq!(record.total_amount, amount);
+    assert_eq!(record.withdrawn, 0);
+    assert_eq!(record.start_ledger, start);
+    assert_eq!(record.end_ledger, end);
+    assert_eq!(record.cliff_ledger, cliff);
+}
+
+#[test]
+fn test_lifecycle_status_tracks_ledgers_and_keeps_withdrawn_total() {
+    let ctx = setup();
+    let id = create_default_stream(&ctx, true);
+    set_ledger(&ctx, START - 1);
+    assert_eq!(ctx.stream.get_status(&id), StreamStatus::Pending);
+    assert_eq!(ctx.stream.get_stream(&id).withdrawn, 0);
+    set_ledger(&ctx, START + 200);
+    assert_eq!(ctx.stream.get_status(&id), StreamStatus::Active);
+    assert_eq!(ctx.stream.streamed_amount(&id), AMOUNT / 5);
+    set_ledger(&ctx, START + 500);
+    ctx.stream.withdraw(&ctx.recipient, &id, &(AMOUNT / 10));
+    assert_eq!(ctx.stream.get_stream(&id).withdrawn, AMOUNT / 10);
+    set_ledger(&ctx, END);
+    assert_eq!(ctx.stream.get_status(&id), StreamStatus::Completed);
+    assert_eq!(ctx.stream.get_stream(&id).withdrawn, AMOUNT / 10);
+}
