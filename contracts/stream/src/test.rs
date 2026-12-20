@@ -510,6 +510,83 @@ fn test_cancel_rejected_after_completion() {
 }
 
 #[test]
+fn test_stream_can_start_at_current_ledger_and_accrues_next_ledger() {
+    let ctx = setup();
+    let current = ctx.env.ledger().sequence();
+    let id = ctx.stream.create_stream(
+        &ctx.sender,
+        &ctx.recipient,
+        &ctx.token_address,
+        &AMOUNT,
+        &current,
+        &(current + 100),
+        &current,
+        &true,
+    );
+
+    assert_eq!(ctx.token.balance(&ctx.sender), AMOUNT * 9);
+    assert_eq!(ctx.vault.balance_of_stream(&id), AMOUNT);
+    assert_eq!(ctx.stream.streamed_amount(&id), 0);
+    set_ledger(&ctx, current + 1);
+    assert_eq!(ctx.stream.streamed_amount(&id), AMOUNT / 100);
+}
+
+#[test]
+fn test_invalid_creation_schedule_does_not_move_tokens() {
+    let ctx = setup();
+    let sender_before = ctx.token.balance(&ctx.sender);
+    let result = ctx.stream.try_create_stream(
+        &ctx.sender,
+        &ctx.recipient,
+        &ctx.token_address,
+        &AMOUNT,
+        &END,
+        &START,
+        &START,
+        &true,
+    );
+
+    assert_eq!(result, Err(Ok(crate::error::StreamError::InvalidTimeRange)));
+    assert_eq!(ctx.token.balance(&ctx.sender), sender_before);
+    assert_eq!(ctx.token.balance(&ctx.vault.address), 0);
+}
+
+#[test]
+fn test_equal_withdrawals_on_two_streams_keep_independent_totals() {
+    let ctx = setup();
+    let first = create_default_stream(&ctx, true);
+    let second = create_default_stream(&ctx, true);
+    set_ledger(&ctx, START + 500);
+
+    let amount = AMOUNT / 4;
+    ctx.stream.withdraw(&ctx.recipient, &first, &amount);
+    ctx.stream.withdraw(&ctx.recipient, &second, &amount);
+
+    assert_eq!(ctx.stream.get_stream(&first).withdrawn, amount);
+    assert_eq!(ctx.stream.get_stream(&second).withdrawn, amount);
+    assert_eq!(ctx.vault.balance_of_stream(&first), AMOUNT - amount);
+    assert_eq!(ctx.vault.balance_of_stream(&second), AMOUNT - amount);
+}
+
+#[test]
+fn test_withdraw_max_matches_explicit_withdrawal_for_equivalent_streams() {
+    let ctx = setup();
+    let max_stream = create_default_stream(&ctx, true);
+    let explicit_stream = create_default_stream(&ctx, true);
+    set_ledger(&ctx, START + 500);
+
+    let quoted = ctx.stream.withdrawable_amount(&max_stream);
+    let max_paid = ctx.stream.withdraw_max(&ctx.recipient, &max_stream);
+    ctx.stream.withdraw(&ctx.recipient, &explicit_stream, &quoted);
+
+    assert_eq!(max_paid, quoted);
+    assert_eq!(ctx.stream.get_stream(&max_stream).withdrawn, quoted);
+    assert_eq!(ctx.stream.get_stream(&explicit_stream).withdrawn, quoted);
+    assert_eq!(ctx.vault.balance_of_stream(&max_stream), AMOUNT - quoted);
+    assert_eq!(ctx.vault.balance_of_stream(&explicit_stream), AMOUNT - quoted);
+}
+
+#[test]
 fn test_create_stream_rejects_invalid_time_range() {
     let ctx = setup();
     let result = ctx.stream.try_create_stream(
