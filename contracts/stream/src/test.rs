@@ -205,12 +205,7 @@ fn contract_events(
     env: &Env,
     contract: &Address,
 ) -> std::vec::Vec<soroban_sdk::xdr::ContractEvent> {
-    use soroban_sdk::testutils::Events as _;
-    env.events()
-        .all()
-        .filter_by_contract(contract)
-        .events()
-        .to_vec()
+    crate::events::test_helpers::events_for_contract(env, contract)
 }
 
 #[test]
@@ -2055,4 +2050,203 @@ fn test_withdraw_max_with_positive_amount_publishes_exactly_one_event() {
         }
         .to_xdr(&ctx.env, &ctx.stream.address),
     );
+}
+
+// ---------------------------------------------------------------------
+// Multi-emitter contract scoping & creation event parity (#393)
+// ---------------------------------------------------------------------
+
+/// Test-only vault stand-in that intentionally emits a `"create"` event with
+/// the same `[Symbol("create"), stream_id]` topic shape as `StreamContract`
+/// during `deposit`, proving tests must scope by emitting contract ID before
+/// matching topic spelling or decoding payloads.
+mod colliding_vault {
+    use soroban_sdk::{contract, contractevent, contractimpl, token, Address, Env};
+
+    #[contractevent(data_format = "vec")]
+    pub struct Create {
+        #[topic]
+        pub stream_id: u64,
+        pub vault_note: u32,
+    }
+
+    #[contract]
+    pub struct CollidingVault;
+
+    #[contractimpl]
+    impl CollidingVault {
+        pub fn deposit(env: Env, from: Address, token: Address, amount: i128, stream_id: u64) {
+            from.require_auth();
+            token::Client::new(&env, &token).transfer(
+                &from,
+                &env.current_contract_address(),
+                &amount,
+            );
+            Create {
+                stream_id,
+                vault_note: 42,
+            }
+            .publish(&env);
+        }
+    }
+}
+
+#[test]
+fn test_contract_scoped_event_filter_separates_stream_and_vault_with_same_topic() {
+    use crate::events::test_helpers::{
+        decode_create_event, events_for_contract_and_topic, is_from_contract,
+    };
+    use soroban_sdk::{testutils::Events as _, xdr};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_sequence_number(100);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let sac = env.register_stellar_asset_contract_v2(token_admin);
+    let token_address = sac.address();
+    token::StellarAssetClient::new(&env, &token_address).mint(&sender, &(AMOUNT * 2));
+
+    let stream_addr = env.register(StreamContract, ());
+    let stream = StreamContractClient::new(&env, &stream_addr);
+    let vault_addr = env.register(colliding_vault::CollidingVault, ());
+
+    stream.initialize(&admin, &vault_addr);
+
+    let id = stream.create_stream(
+        &sender,
+        &recipient,
+        &token_address,
+        &AMOUNT,
+        &START,
+        &END,
+        &CLIFF,
+        &true,
+    );
+
+    // Unscoped log contains 3 events: token transfer, colliding vault "create",
+    // and stream "create". Two distinct contracts share the exact "create" topic.
+    let all_emitted = env.events().all();
+    let all_events = all_emitted.events();
+    assert_eq!(all_events.len(), 3, "unexpected events: {all_events:?}");
+
+    let unscoped_create_count = all_events
+        .iter()
+        .filter(|event| match &event.body {
+            xdr::ContractEventBody::V0(v0) => match v0.topics.first() {
+                Some(xdr::ScVal::Symbol(sym)) => sym.0.as_slice() == b"create",
+                _ => false,
+            },
+        })
+        .count();
+    assert_eq!(
+        unscoped_create_count, 2,
+        "both Stream and CollidingVault emitted a \"create\" topic"
+    );
+
+    // Scoping strictly by emitting contract ID separates the two cleanly.
+    let stream_creates = events_for_contract_and_topic(&env, &stream_addr, "create");
+    let vault_creates = events_for_contract_and_topic(&env, &vault_addr, "create");
+    assert_eq!(stream_creates.len(), 1);
+    assert_eq!(vault_creates.len(), 1);
+
+    assert!(is_from_contract(&env, &stream_addr, &stream_creates[0]));
+    assert!(!is_from_contract(&env, &stream_addr, &vault_creates[0]));
+    assert!(is_from_contract(&env, &vault_addr, &vault_creates[0]));
+
+    let decoded = decode_create_event(&env, &stream_addr, &stream_creates[0]);
+    assert_eq!(decoded.stream_id, id);
+}
+
+/// #393 — decoded Stream creation event matches the stored `Stream` record
+/// across the same lifecycle fixture (`stream_id`, `token`, ledger boundaries,
+/// `sender`, `recipient`, `total_amount`, and `cancellable`).
+#[test]
+fn test_create_event_matches_stored_record_parity() {
+    use crate::events::test_helpers::{
+        address_to_sc_address, decode_create_event, events_for_contract_and_topic,
+    };
+
+    let ctx = setup();
+    let creation_ledger: u32 = 500;
+    let start_ledger: u32 = 1_234;
+    let cliff_ledger: u32 = 1_567;
+    let end_ledger: u32 = 2_890;
+    let total_amount: i128 = 777_777;
+    let cancellable = false;
+
+    set_ledger(&ctx, creation_ledger);
+    let stream_id = ctx.stream.create_stream(
+        &ctx.sender,
+        &ctx.recipient,
+        &ctx.token_address,
+        &total_amount,
+        &start_ledger,
+        &end_ledger,
+        &cliff_ledger,
+        &cancellable,
+    );
+
+    // Scope strictly to the Stream contract ID before decoding topics/payload.
+    let stream_creates = events_for_contract_and_topic(&ctx.env, &ctx.stream.address, "create");
+    assert_eq!(
+        stream_creates.len(),
+        1,
+        "create_stream must emit exactly one Stream create event"
+    );
+    let decoded = decode_create_event(&ctx.env, &ctx.stream.address, &stream_creates[0]);
+
+    // Read contract state at the exact same ledger checkpoint as the event.
+    assert_eq!(ctx.env.ledger().sequence(), creation_ledger);
+    let stored = ctx.stream.get_stream(&stream_id);
+
+    assert_eq!(decoded.stream_id, stream_id);
+    assert_eq!(decoded.stream_id, stored.id);
+    assert_eq!(decoded.sender, address_to_sc_address(&ctx.env, &stored.sender));
+    assert_eq!(
+        decoded.recipient,
+        address_to_sc_address(&ctx.env, &stored.recipient)
+    );
+    assert_eq!(decoded.token, address_to_sc_address(&ctx.env, &stored.token));
+    assert_eq!(decoded.total_amount, stored.total_amount);
+    assert_eq!(decoded.start_ledger, stored.start_ledger);
+    assert_eq!(decoded.end_ledger, stored.end_ledger);
+    assert_eq!(decoded.cliff_ledger, stored.cliff_ledger);
+    assert_eq!(decoded.cancellable, stored.cancellable);
+
+    // Checkpoint metadata invariants on the newly created record.
+    assert_eq!(stored.created_at, creation_ledger);
+    assert_eq!(stored.withdrawn, 0);
+    assert_eq!(stored.cancelled_at_ledger, 0);
+
+    // Advance the same fixture through completion and a withdrawal: immutable
+    // creation-event fields continue to match while `withdrawn` advances.
+    set_ledger(&ctx, end_ledger);
+    ctx.stream.withdraw(&ctx.recipient, &stream_id, &total_amount);
+    let after_withdraw = ctx.stream.get_stream(&stream_id);
+
+    assert_eq!(decoded.stream_id, after_withdraw.id);
+    assert_eq!(
+        decoded.token,
+        address_to_sc_address(&ctx.env, &after_withdraw.token)
+    );
+    assert_eq!(decoded.start_ledger, after_withdraw.start_ledger);
+    assert_eq!(decoded.end_ledger, after_withdraw.end_ledger);
+    assert_eq!(decoded.cliff_ledger, after_withdraw.cliff_ledger);
+    assert_eq!(decoded.total_amount, after_withdraw.total_amount);
+    assert_eq!(decoded.cancellable, after_withdraw.cancellable);
+    assert_eq!(
+        decoded.sender,
+        address_to_sc_address(&ctx.env, &after_withdraw.sender)
+    );
+    assert_eq!(
+        decoded.recipient,
+        address_to_sc_address(&ctx.env, &after_withdraw.recipient)
+    );
+    assert_eq!(after_withdraw.withdrawn, total_amount);
+    assert_eq!(after_withdraw.created_at, creation_ledger);
 }

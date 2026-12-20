@@ -303,16 +303,43 @@ impl StreamContract {
     }
 
     /// Number of streams created by `sender`.
+    ///
+    /// Returns the length of the same append-only `SenderStreams` index list
+    /// read by [`Self::get_sender_streams`]. Because entries are only ever
+    /// appended on `create_stream` (oldest first, ascending `stream_id`),
+    /// this value can be used as the upper bound when paginating through
+    /// [`Self::get_sender_streams`].
     pub fn sender_stream_count(env: Env, sender: Address) -> u32 {
         storage::get_sender_streams(&env, &sender).len()
     }
 
     /// Number of streams received by `recipient`.
+    ///
+    /// Returns the length of the same append-only `RecipientStreams` index
+    /// list read by [`Self::get_recipient_streams`]. Because entries are only
+    /// ever appended on `create_stream` (oldest first, ascending `stream_id`),
+    /// this value can be used as the upper bound when paginating through
+    /// [`Self::get_recipient_streams`].
     pub fn recipient_stream_count(env: Env, recipient: Address) -> u32 {
         storage::get_recipient_streams(&env, &recipient).len()
     }
 
     /// A page of stream ids created by `sender`, starting at `offset`.
+    ///
+    /// # Ordering
+    ///
+    /// Results are returned in **creation order (oldest first, ascending
+    /// `stream_id`)**: each `create_stream` appends the newly allocated,
+    /// monotonically increasing id to `sender`'s index list. Streams are never
+    /// removed from this list (even after completion or cancellation), so
+    /// offsets and relative ordering remain stable across calls.
+    ///
+    /// # Pagination
+    ///
+    /// Pair with [`Self::sender_stream_count`] to determine the total number
+    /// of entries available to paginate. An `offset` at or past that count
+    /// returns an empty page; `offset + limit` saturates at the end of the
+    /// list.
     ///
     /// # Errors
     ///
@@ -330,7 +357,22 @@ impl StreamContract {
         Ok(paginate(&all, offset, limit))
     }
 
-    /// A page of stream ids received by `recipient`, starting at `offset`.
+    /// A page of streams received by `recipient`, starting at `offset`.
+    ///
+    /// # Ordering
+    ///
+    /// Results are returned in **creation order (oldest first, ascending
+    /// `stream_id`)**: each `create_stream` appends the newly allocated,
+    /// monotonically increasing id to `recipient`'s index list. Streams are
+    /// never removed from this list (even after completion or cancellation),
+    /// so offsets and relative ordering remain stable across calls.
+    ///
+    /// # Pagination
+    ///
+    /// Pair with [`Self::recipient_stream_count`] to determine the total
+    /// number of entries available to paginate. An `offset` at or past that
+    /// count returns an empty page; `offset + limit` saturates at the end of
+    /// the list.
     ///
     /// # Errors
     ///
