@@ -16,6 +16,20 @@
 #   scripts/deploy.sh --dry-run testnet deployer
 #   CONFIRM_MAINNET=yes scripts/deploy.sh mainnet deployer
 #
+# Named deployment identity:
+#   The second argument is the name (alias) of a `stellar keys` identity, not
+#   a secret key. It is passed as `--source <alias>` to every deploy and
+#   invoke call, and its public address becomes the contracts' admin.
+#   For example, with a public test identity called "alice":
+#
+#   stellar keys generate alice --network testnet --fund
+#   scripts/deploy.sh testnet alice
+#
+# Working directory:
+#   The script can be run from any directory; it changes to the repository
+#   root first, so build artifacts and deployments/<network>.json are always
+#   resolved relative to the repository, never to the caller's directory.
+#
 # Options:
 #   --dry-run   Build and optimize the wasm locally, then print the planned
 #               steps and the exact `stellar` commands in order, without
@@ -27,6 +41,11 @@
 #   deployments/<network>.json   contract ids, wasm hashes, admin, timestamp
 #   stdout                       a DEPLOYMENTS.md table and the env lines the
 #                                frontend and API need
+#
+# Errors:
+#   Any failure exits nonzero and names the stage it happened in, e.g.
+#   "error: [stage: build] cargo build failed (exit 101)". Stages, in order:
+#   preflight, build, optimize, deploy, initialize, verify, record.
 #
 # Re-running deploys fresh contract instances (Soroban has no "redeploy in
 # place" for code plus storage); each run gets a new set of contract ids and
@@ -62,9 +81,18 @@ SOURCE="${POSITIONAL[1]:-deployer}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# The deployment stage currently running; included in every error message
+# so a failure says where it happened (build, deploy, initialize, ...).
+CURRENT_STAGE="preflight"
+
 die() {
-  echo "error: $*" >&2
+  echo "error: [stage: $CURRENT_STAGE] $*" >&2
   exit 1
+}
+
+# Marks the start of a deployment stage.
+stage() {
+  CURRENT_STAGE="$1"
 }
 
 command -v stellar >/dev/null 2>&1 \
@@ -122,7 +150,11 @@ invoke() {
     echo "[dry-run] stellar contract invoke --id $id --source $SOURCE --network $NETWORK -- $*" >&2
     return 0
   fi
-  stellar contract invoke --id "$id" --source "$SOURCE" --network "$NETWORK" -- "$@"
+  local status=0
+  stellar contract invoke --id "$id" --source "$SOURCE" --network "$NETWORK" -- "$@" || status=$?
+  if [ "$status" -ne 0 ]; then
+    die "stellar contract invoke of '$1' on contract $id failed (exit $status)"
+  fi
 }
 
 expect_eq() {
@@ -142,31 +174,60 @@ if command -v rustup >/dev/null 2>&1 \
   die "the wasm32v1-none target is not installed. Install it with: rustup target add wasm32v1-none"
 fi
 
+stage build
 echo
 echo "-- Building all contracts to wasm32v1-none (release) --"
+BUILD_STATUS=0
 cargo build --target wasm32v1-none --release \
   -p stellar-stream-hive-vault \
   -p stellar-stream-hive-stream \
-  -p stellar-stream-hive-registry
+  -p stellar-stream-hive-registry || BUILD_STATUS=$?
+[ "$BUILD_STATUS" -eq 0 ] || die "cargo build failed (exit $BUILD_STATUS)"
 
 WASM_DIR="target/wasm32v1-none/release"
 VAULT_WASM="$WASM_DIR/stellar_stream_hive_vault.wasm"
 STREAM_WASM="$WASM_DIR/stellar_stream_hive_stream.wasm"
 REGISTRY_WASM="$WASM_DIR/stellar_stream_hive_registry.wasm"
 
-for f in "$VAULT_WASM" "$STREAM_WASM" "$REGISTRY_WASM"; do
-  [ -f "$f" ] || die "expected build artifact not found: $f"
-done
+# Each argument is "<path>|<package>". Lists every missing file with the
+# package that should have produced it, then stops before anything is
+# deployed, so a partial build or optimize fails here and not mid-deployment.
+require_artifacts() {
+  local stage="$1" entry path package missing=0
+  shift
+  for entry in "$@"; do
+    path="${entry%%|*}"
+    package="${entry##*|}"
+    if [ ! -f "$path" ]; then
+      echo "error: $stage artifact missing: $path (expected from package '$package')" >&2
+      missing=$((missing + 1))
+    fi
+  done
+  if [ "$missing" -gt 0 ]; then
+    die "$missing expected $stage artifact(s) missing. Nothing was deployed; fix the build output above and re-run."
+  fi
+}
 
+require_artifacts "build" \
+  "$VAULT_WASM|stellar-stream-hive-vault" \
+  "$STREAM_WASM|stellar-stream-hive-stream" \
+  "$REGISTRY_WASM|stellar-stream-hive-registry"
+
+stage optimize
 echo
 echo "-- Optimizing wasm binaries --"
-stellar contract optimize --wasm "$VAULT_WASM"
-stellar contract optimize --wasm "$STREAM_WASM"
-stellar contract optimize --wasm "$REGISTRY_WASM"
+for f in "$VAULT_WASM" "$STREAM_WASM" "$REGISTRY_WASM"; do
+  stellar contract optimize --wasm "$f" || die "stellar contract optimize failed for $f"
+done
 
 VAULT_WASM_OPT="${VAULT_WASM%.wasm}.optimized.wasm"
 STREAM_WASM_OPT="${STREAM_WASM%.wasm}.optimized.wasm"
 REGISTRY_WASM_OPT="${REGISTRY_WASM%.wasm}.optimized.wasm"
+
+require_artifacts "optimized wasm" \
+  "$VAULT_WASM_OPT|stellar-stream-hive-vault" \
+  "$STREAM_WASM_OPT|stellar-stream-hive-stream" \
+  "$REGISTRY_WASM_OPT|stellar-stream-hive-registry"
 
 VAULT_HASH="$(sha256_of "$VAULT_WASM_OPT")"
 STREAM_HASH="$(sha256_of "$STREAM_WASM_OPT")"
@@ -178,9 +239,14 @@ deploy() {
     echo "<${2}-contract-id>"
     return 0
   fi
-  stellar contract deploy --wasm "$1" --source "$SOURCE" --network "$NETWORK"
+  local status=0
+  stellar contract deploy --wasm "$1" --source "$SOURCE" --network "$NETWORK" || status=$?
+  if [ "$status" -ne 0 ]; then
+    die "stellar contract deploy of the $2 contract failed (exit $status)"
+  fi
 }
 
+stage deploy
 echo
 echo "-- Deploying vault contract --"
 VAULT_ID="$(deploy "$VAULT_WASM_OPT" vault)"
@@ -196,6 +262,7 @@ echo "-- Deploying registry contract --"
 REGISTRY_ID="$(deploy "$REGISTRY_WASM_OPT" registry)"
 echo "registry contract id: $REGISTRY_ID"
 
+stage initialize
 echo
 echo "-- Initializing vault (admin=$ADMIN_ADDRESS, stream_contract=$STREAM_ID) --"
 invoke "$VAULT_ID" initialize --admin "$ADMIN_ADDRESS" --stream_contract "$STREAM_ID"
@@ -214,12 +281,20 @@ if [ "" = "true" ]; then
   exit 0
 fi
 
+stage verify
 echo
 echo "-- Verifying the deployment --"
-expect_eq "vault admin" "$(invoke "$VAULT_ID" get_admin | unquote)" "$ADMIN_ADDRESS"
-expect_eq "vault trusts the stream contract" "$(invoke "$VAULT_ID" get_stream_contract | unquote)" "$STREAM_ID"
-expect_eq "registry admin" "$(invoke "$REGISTRY_ID" get_admin | unquote)" "$ADMIN_ADDRESS"
-expect_eq "stream contract starts unpaused" "$(invoke "$STREAM_ID" is_paused | unquote)" "false"
+# Each result is captured in an assignment first so that a failed invoke
+# stops the script (set -e) with its own stage error, instead of being
+# swallowed inside a command substitution argument.
+ACTUAL="$(invoke "$VAULT_ID" get_admin | unquote)"
+expect_eq "vault admin" "$ACTUAL" "$ADMIN_ADDRESS"
+ACTUAL="$(invoke "$VAULT_ID" get_stream_contract | unquote)"
+expect_eq "vault trusts the stream contract" "$ACTUAL" "$STREAM_ID"
+ACTUAL="$(invoke "$REGISTRY_ID" get_admin | unquote)"
+expect_eq "registry admin" "$ACTUAL" "$ADMIN_ADDRESS"
+ACTUAL="$(invoke "$STREAM_ID" is_paused | unquote)"
+expect_eq "stream contract starts unpaused" "$ACTUAL" "false"
 
 if [ "$DRY_RUN" = 1 ]; then
   echo
@@ -228,7 +303,12 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
+stage record
 DEPLOYED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+COMMIT_REF="$(git rev-parse --short HEAD 2>/dev/null)" || COMMIT_REF=""
+OBSERVED_LEDGER="$(stellar network status --network "$NETWORK" 2>/dev/null \
+  | grep -o '"ingest_latest_ledger":[[:space:]]*[0-9]*' \
+  | grep -o '[0-9]*$')" || OBSERVED_LEDGER=""
 mkdir -p deployments
 
 # Keep the previous ids: funds may still sit in the old contracts.
@@ -238,16 +318,24 @@ if [ -f "deployments/$NETWORK.json" ]; then
   echo "kept the previous deployment record as $BACKUP"
 fi
 
+# Build the optional fields conditionally so older records that lack them
+# remain valid: readers must treat commit_ref and observed_ledger as optional.
+OPTIONAL_FIELDS=""
+if [ -n "$COMMIT_REF" ]; then
+  OPTIONAL_FIELDS="${OPTIONAL_FIELDS}  \"commit_ref\": \"$COMMIT_REF\",
+"
+fi
+
 cat > "deployments/$NETWORK.json" <<EOF
 {
   "network": "$NETWORK",
   "deployed_at": "$DEPLOYED_AT",
-  "admin": "$ADMIN_ADDRESS",
+${OPTIONAL_FIELDS}  "admin": "$ADMIN_ADDRESS",
   "contracts": {
     "vault":    { "id": "$VAULT_ID",    "wasm_sha256": "$VAULT_HASH" },
     "stream":   { "id": "$STREAM_ID",   "wasm_sha256": "$STREAM_HASH" },
     "registry": { "id": "$REGISTRY_ID", "wasm_sha256": "$REGISTRY_HASH" }
-  }
+  }$([ -n "$OBSERVED_LEDGER" ] && printf ',\n  "observed_ledger": %s' "$OBSERVED_LEDGER")
 }
 EOF
 

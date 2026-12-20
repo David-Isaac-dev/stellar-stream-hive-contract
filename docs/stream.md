@@ -56,6 +56,71 @@ If the recipient withdraws `20,000` at the halfway point, `withdrawn`
 becomes `20,000`, and `withdrawable_amount` at that same instant becomes
 `44,990 - 20,000 = 24,990`.
 
+### Worked example: next claim eligibility for a scheduled stream
+
+The docs sometimes say "claim" for what the contract calls `withdraw`. There
+is no claim function. The amount a recipient can take right now is
+`withdrawable_amount`, and it is `0` until `cliff_ledger`. This example reads
+eligibility for stream `1`, created with:
+
+- `total_amount` `100,000`, `start_ledger` `1,000`, `cliff_ledger` `4,000`,
+  `end_ledger` `11,000`, `cancellable` `true`.
+- A duration of `10,000` ledgers, so the stream accrues `10` units per ledger.
+- No withdrawals yet, so `withdrawn` is `0`.
+
+The **first eligible checkpoint** is the first ledger `L >= cliff_ledger`
+where `withdrawable_amount` is greater than `0`. Here that is `4,000`, the
+cliff itself, because the stream has already accrued `30,000` by then.
+
+The read sequence, before the cliff and then at the checkpoint:
+
+| Step | Read | Ledger | Result | Meaning |
+|---|---|---|---|---|
+| 1 | Latest ledger from your RPC endpoint (`getLatestLedger`) | `3999` | sequence `3999` | Not a contract call. The contracts do not expose the current ledger |
+| 2 | `get_stream --stream_id 1` | `3999` | schedule fields, `status: Active` | `start_ledger` has passed and `end_ledger` has not |
+| 3 | `withdrawable_amount --stream_id 1` | `3999` | `0` | Before the cliff, so forced to `0` |
+| 4 | `streamed_amount --stream_id 1` | `3999` | `29990` | `100,000 × 2,999 / 10,000`. Accrued, but not claimable yet |
+| 5 | Latest ledger from your RPC endpoint | `4000` | sequence `4000` | First eligible checkpoint |
+| 6 | `get_stream --stream_id 1` | `4000` | same schedule, `status: Active` | The schedule does not change |
+| 7 | `withdrawable_amount --stream_id 1` | `4000` | `30000` | `streamed 30,000 − withdrawn 0` |
+| 8 | `streamed_amount --stream_id 1` | `4000` | `30000` | `100,000 × 3,000 / 10,000` |
+
+The commands for steps 2–4 and 6–8:
+
+```bash
+export NETWORK=testnet
+export STREAM_ID=<stream contract id>   # C... (see DEPLOYMENTS.md)
+
+# Step 2 / 6: schedule (abbreviated return value)
+stellar contract invoke --id $STREAM_ID --source <any identity> --network $NETWORK -- \
+  get_stream --stream_id 1
+# { total_amount: 100000, withdrawn: 0, start_ledger: 1000,
+#   cliff_ledger: 4000, end_ledger: 11000, status: Active, ... }
+
+# Step 3 / 7: claimable amount
+stellar contract invoke --id $STREAM_ID --source <any identity> --network $NETWORK -- \
+  withdrawable_amount --stream_id 1
+
+# Step 4 / 8: accrued amount
+stellar contract invoke --id $STREAM_ID --source <any identity> --network $NETWORK -- \
+  streamed_amount --stream_id 1
+```
+
+How to read these results:
+
+- **Record the ledger with every read.** Read-only calls are evaluated
+  against the latest ledger at simulation time. The step 7 and step 8 values
+  are valid for ledger `4000`. If the latest ledger has moved on, they are
+  not the values at the checkpoint.
+- **`streamed_amount` is not a claimable amount before the cliff.** At
+  ledger `3999`, `streamed_amount` is `29990`, but `withdrawable_amount` is
+  `0`. Use `withdrawable_amount` for eligibility.
+- **Eligibility is the same as "withdrawable is above zero".** Once the
+  checkpoint is reached, `withdrawable_amount` is the value that
+  `withdraw --amount` accepts. `withdraw_max --stream_id 1` pulls that same
+  amount (`30000` at ledger `4000`). That is a write, and it is not part of
+  this read sequence.
+
 ### Cancellation freezing
 
 If the sender cancels at ledger `260,000`, the contract:
@@ -180,6 +245,26 @@ Read-only, with `status` recomputed live.
 
 Read-only, indexed lookups.
 
+#### Role indexes vs. chronological lists
+
+The per-party lookups are **role indexes**: each one filters on a single
+role field of the stored `Stream` and returns the matching records in
+creation order (ascending `stream_id`). They are not global chronological
+lists of every stream in the contract.
+
+| Method | Kind | Filters on | Ordering of returned records |
+|---|---|---|---|
+| `get_streams_by_sender(sender)` | Role index | `stream.sender == sender` | Creation order (ascending `stream_id`) |
+| `get_streams_by_recipient(recipient)` | Role index | `stream.recipient == recipient` | Creation order (ascending `stream_id`) |
+| `get_streams_by_sender_page(sender, offset, limit)` | Role index (paged) | `stream.sender == sender` | Creation order, sliced by `offset`/`limit` (limit capped at `MAX_PAGE_SIZE = 50`) |
+| `get_streams_by_recipient_page(recipient, offset, limit)` | Role index (paged) | `stream.recipient == recipient` | Creation order, sliced by `offset`/`limit` (limit capped at `MAX_PAGE_SIZE = 50`) |
+| `count_streams_by_sender(sender)` | Role index (count) | `stream.sender == sender` | N/A — returns a `u32` count, not records |
+| `count_streams_by_recipient(recipient)` | Role index (count) | `stream.recipient == recipient` | N/A — returns a `u32` count, not records |
+
+A stream where `sender == recipient` appears in **both** indexes (once under
+the sender index and once under the recipient index), so the two counts are
+independent.
+
 ### `count_streams_by_sender(env, sender) -> u32` / `count_streams_by_recipient(env, recipient) -> u32`
 
 Read-only. Number of streams ever created for that party.
@@ -195,12 +280,67 @@ streams; an `offset` past the end returns an empty vec. Prefer these over
 
 Read-only, live-computed status.
 
+### Verifying an exact final single-unit claim
+
+This isolated example uses integer inputs only and shows how to confirm that
+the very last claim of a stream is exactly `1` unit.
+
+Stream parameters: `total_amount = 10`, `start_ledger = 0`,
+`end_ledger = 10` (so `total_duration = 10`), no cliff (`cliff_ledger = 0`).
+Accrual is `10 * elapsed / 10 = elapsed`, i.e. exactly `1` unit per ledger.
+
+| Ledger | `elapsed` | `streamed` | Prior `withdrawn` | `withdrawable` |
+|---|---|---|---|---|
+| `0` | `0` | `0` | `0` | `0` |
+| `3` | `3` | `3` | `0` | `3` |
+| `3` (after claim of `3`) | `3` | `3` | `3` | `0` |
+| `7` | `7` | `7` | `3` | `4` |
+| `7` (after claim of `4`) | `7` | `7` | `7` | `0` |
+| `10` | `10` | `10` | `7` | `3` |
+| `10` (after claim of `2`) | `10` | `10` | `9` | `1` |
+| `10` (after final claim of `1`) | `10` | `10` | `10` | `0` |
+
+Trace:
+
+1. At ledger `3`, the recipient claims `3` (`withdrawn = 3`).
+2. At ledger `7`, `streamed = 7`, so `withdrawable = 7 - 3 = 4`; the
+   recipient claims `4` (`withdrawn = 7`).
+3. At ledger `10` (the end), `streamed = 10`, so `withdrawable = 10 - 7 = 3`.
+   The recipient claims `2` (`withdrawn = 9`), leaving `withdrawable = 1`.
+4. The final `withdraw_max` (or `withdraw(recipient, id, 1)`) returns exactly
+   `1`, and `withdrawn` becomes `10 == total_amount`.
+
+Because `checked_div` always rounds down, the final claim can never exceed
+the remaining unclaimed accrual; here the arithmetic is exact, so the last
+`Max` amount is precisely `1` unit and `withdrawable_amount` is `0`
+afterwards.
+
 ### `pause(env)` / `unpause(env)` / `is_paused(env) -> bool`
 
 `pause` and `unpause` require the admin's authorization. While paused,
 `create_stream` fails with `Paused`. **Pausing never blocks `withdraw`,
 `withdraw_max` or `cancel_stream`** -- it is an emergency brake on new
 deposits, not a way to trap funds that are already streaming.
+
+#### Expected responses while creation is paused
+
+Assume a toy stream already exists (created before the pause) with
+`total_amount = 100`, `start_ledger = 0`, `end_ledger = 100`, no cliff, and
+`cancellable = true`. With the contract paused, the observable outcomes are:
+
+| Call | Outcome while paused |
+|---|---|
+| `get_stream(id)` | Succeeds; returns the stream with live-computed `status` |
+| `streamed_amount(id)` | Succeeds; returns the accrued amount for the current ledger |
+| `withdrawable_amount(id)` | Succeeds; returns `streamed - withdrawn` (floored at 0) |
+| `get_status(id)` | Succeeds; returns the live-computed `StreamStatus` |
+| `withdraw(recipient, id, amount)` | Succeeds (subject to `ExceedsWithdrawable`); pause does not block it |
+| `withdraw_max(recipient, id)` | Succeeds; returns the full withdrawable balance (0 if none) |
+| `cancel_stream(sender, id)` | Succeeds (subject to `NotCancellable`/`AlreadyFinalized`); pause does not block it |
+| `create_stream(...)` | Fails with `Paused`; no stream is created and no deposit is pulled |
+
+In short: every read and every action on an **existing** stream behaves
+exactly as it would unpaused; only new stream creation is rejected.
 
 ### `get_admin(env) -> Address`
 
