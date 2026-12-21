@@ -2505,3 +2505,62 @@ fn test_counts_stay_isolated_when_one_wallet_has_both_roles() {
         assert_eq!(s.recipient, dual_role, "stream {rid} must have dual_role as recipient");
     }
 }
+
+#[test]
+fn test_max_withdrawals_at_different_ledgers_claim_only_new_amount() {
+    let ctx = setup();
+    let id = create_default_stream(&ctx, true);
+    set_ledger(&ctx, START + 250);
+    assert_eq!(ctx.stream.withdraw_max(&ctx.recipient, &id), AMOUNT / 4);
+    set_ledger(&ctx, START + 500);
+    assert_eq!(ctx.stream.withdraw_max(&ctx.recipient, &id), AMOUNT / 4);
+    assert_eq!(ctx.token.balance(&ctx.recipient), AMOUNT / 2);
+    assert_eq!(ctx.stream.get_stream(&id).withdrawn, AMOUNT / 2);
+}
+
+#[test]
+fn test_partial_withdrawal_reads_match_at_same_ledger() {
+    let ctx = setup();
+    let id = create_default_stream(&ctx, true);
+    set_ledger(&ctx, START + 400);
+    ctx.stream.withdraw(&ctx.recipient, &id, &(AMOUNT / 10));
+    let record = ctx.stream.get_stream(&id);
+    let streamed = ctx.stream.streamed_amount(&id);
+    let remaining = ctx.stream.withdrawable_amount(&id);
+    assert_eq!(record.withdrawn, AMOUNT / 10);
+    assert_eq!(streamed, AMOUNT * 4 / 10);
+    assert_eq!(remaining, streamed - record.withdrawn);
+}
+
+#[test]
+fn test_completed_stream_max_withdraws_final_single_unit() {
+    let ctx = setup();
+    let total = 1_001i128;
+    let id = ctx.stream.create_stream(
+        &ctx.sender, &ctx.recipient, &ctx.token_address, &total, &START, &END, &CLIFF, &true,
+    );
+    set_ledger(&ctx, END);
+    ctx.stream.withdraw(&ctx.recipient, &id, &333);
+    ctx.stream.withdraw(&ctx.recipient, &id, &333);
+    ctx.stream.withdraw(&ctx.recipient, &id, &334);
+    assert_eq!(ctx.stream.withdrawable_amount(&id), 1);
+    assert_eq!(ctx.stream.withdraw_max(&ctx.recipient, &id), 1);
+    assert_eq!(ctx.stream.get_stream(&id).withdrawn, total);
+    assert_eq!(ctx.vault.balance_of_stream(&id), 0);
+}
+
+#[test]
+fn test_cancelling_one_stream_preserves_another_for_same_sender() {
+    let ctx = setup();
+    let cancelled = create_default_stream(&ctx, true);
+    let preserved = create_default_stream(&ctx, true);
+    set_ledger(&ctx, START + 400);
+    let before = ctx.stream.get_stream(&preserved);
+    let streamed_before = ctx.stream.streamed_amount(&preserved);
+    let withdrawable_before = ctx.stream.withdrawable_amount(&preserved);
+    ctx.stream.cancel_stream(&ctx.sender, &cancelled);
+    assert_eq!(ctx.stream.get_stream(&preserved), before);
+    assert_eq!(ctx.stream.streamed_amount(&preserved), streamed_before);
+    assert_eq!(ctx.stream.withdrawable_amount(&preserved), withdrawable_before);
+    assert_eq!(ctx.vault.balance_of_stream(&preserved), AMOUNT);
+}
