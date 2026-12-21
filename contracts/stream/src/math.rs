@@ -321,4 +321,58 @@ mod tests {
             Err(StreamError::MathOverflow)
         );
     }
+
+    #[test]
+    fn checkpoints_are_independent_of_read_order() {
+        let env = Env::default();
+        let s = make_stream(&env, 100, 200, 100, 1000);
+
+        let late = streamed_amount(&s, 175).unwrap();
+        let early = streamed_amount(&s, 125).unwrap();
+        assert_eq!(late, 750);
+        assert_eq!(early, 250);
+        assert_eq!(streamed_amount(&s, 175).unwrap(), late);
+        assert_eq!(streamed_amount(&s, 125).unwrap(), early);
+    }
+
+    #[test]
+    fn odd_amount_over_two_ledgers_rounds_down_until_end() {
+        let env = Env::default();
+        let s = make_stream(&env, 10, 12, 11, 5);
+
+        assert_eq!(streamed_amount(&s, 11).unwrap(), 2);
+        assert_eq!(streamed_amount(&s, 12).unwrap(), 5);
+    }
+
+    #[test]
+    fn cliff_gates_streams_independently_of_withdrawn_amount() {
+        let env = Env::default();
+        let mut untouched = make_stream(&env, 100, 200, 150, 1000);
+        let mut partially_withdrawn = untouched.clone();
+        untouched.withdrawn = 0;
+        partially_withdrawn.withdrawn = 200;
+
+        assert_eq!(withdrawable_amount(&untouched, 149).unwrap(), 0);
+        assert_eq!(withdrawable_amount(&partially_withdrawn, 149).unwrap(), 0);
+        assert_eq!(withdrawable_amount(&untouched, 150).unwrap(), 500);
+        assert_eq!(withdrawable_amount(&partially_withdrawn, 150).unwrap(), 300);
+    }
+
+    #[test]
+    fn cancelled_checkpoint_freezes_streamed_and_claimable_remainder() {
+        let env = Env::default();
+        let mut s = make_stream(&env, 100, 200, 100, 1001);
+        s.status = StreamStatus::Cancelled;
+        s.cancelled_at_ledger = 151;
+        s.withdrawn = 200;
+
+        let streamed_at_cancel = streamed_amount(&s, 151).unwrap();
+        let claimable_at_cancel = withdrawable_amount(&s, 151).unwrap();
+        assert_eq!(streamed_at_cancel, 510);
+        assert_eq!(claimable_at_cancel, 310);
+        for later in [152, 175, 200, 10_000] {
+            assert_eq!(streamed_amount(&s, later).unwrap(), streamed_at_cancel);
+            assert_eq!(withdrawable_amount(&s, later).unwrap(), claimable_at_cancel);
+        }
+    }
 }
