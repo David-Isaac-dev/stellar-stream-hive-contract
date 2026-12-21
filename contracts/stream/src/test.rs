@@ -205,12 +205,7 @@ fn contract_events(
     env: &Env,
     contract: &Address,
 ) -> std::vec::Vec<soroban_sdk::xdr::ContractEvent> {
-    use soroban_sdk::testutils::Events as _;
-    env.events()
-        .all()
-        .filter_by_contract(contract)
-        .events()
-        .to_vec()
+    crate::events::test_helpers::events_for_contract(env, contract)
 }
 
 #[test]
@@ -507,6 +502,83 @@ fn test_cancel_rejected_after_completion() {
     let id = create_default_stream(&ctx, true);
     set_ledger(&ctx, END + 1);
     ctx.stream.cancel_stream(&ctx.sender, &id);
+}
+
+#[test]
+fn test_stream_can_start_at_current_ledger_and_accrues_next_ledger() {
+    let ctx = setup();
+    let current = ctx.env.ledger().sequence();
+    let id = ctx.stream.create_stream(
+        &ctx.sender,
+        &ctx.recipient,
+        &ctx.token_address,
+        &AMOUNT,
+        &current,
+        &(current + 100),
+        &current,
+        &true,
+    );
+
+    assert_eq!(ctx.token.balance(&ctx.sender), AMOUNT * 9);
+    assert_eq!(ctx.vault.balance_of_stream(&id), AMOUNT);
+    assert_eq!(ctx.stream.streamed_amount(&id), 0);
+    set_ledger(&ctx, current + 1);
+    assert_eq!(ctx.stream.streamed_amount(&id), AMOUNT / 100);
+}
+
+#[test]
+fn test_invalid_creation_schedule_does_not_move_tokens() {
+    let ctx = setup();
+    let sender_before = ctx.token.balance(&ctx.sender);
+    let result = ctx.stream.try_create_stream(
+        &ctx.sender,
+        &ctx.recipient,
+        &ctx.token_address,
+        &AMOUNT,
+        &END,
+        &START,
+        &START,
+        &true,
+    );
+
+    assert_eq!(result, Err(Ok(crate::error::StreamError::InvalidTimeRange)));
+    assert_eq!(ctx.token.balance(&ctx.sender), sender_before);
+    assert_eq!(ctx.token.balance(&ctx.vault.address), 0);
+}
+
+#[test]
+fn test_equal_withdrawals_on_two_streams_keep_independent_totals() {
+    let ctx = setup();
+    let first = create_default_stream(&ctx, true);
+    let second = create_default_stream(&ctx, true);
+    set_ledger(&ctx, START + 500);
+
+    let amount = AMOUNT / 4;
+    ctx.stream.withdraw(&ctx.recipient, &first, &amount);
+    ctx.stream.withdraw(&ctx.recipient, &second, &amount);
+
+    assert_eq!(ctx.stream.get_stream(&first).withdrawn, amount);
+    assert_eq!(ctx.stream.get_stream(&second).withdrawn, amount);
+    assert_eq!(ctx.vault.balance_of_stream(&first), AMOUNT - amount);
+    assert_eq!(ctx.vault.balance_of_stream(&second), AMOUNT - amount);
+}
+
+#[test]
+fn test_withdraw_max_matches_explicit_withdrawal_for_equivalent_streams() {
+    let ctx = setup();
+    let max_stream = create_default_stream(&ctx, true);
+    let explicit_stream = create_default_stream(&ctx, true);
+    set_ledger(&ctx, START + 500);
+
+    let quoted = ctx.stream.withdrawable_amount(&max_stream);
+    let max_paid = ctx.stream.withdraw_max(&ctx.recipient, &max_stream);
+    ctx.stream.withdraw(&ctx.recipient, &explicit_stream, &quoted);
+
+    assert_eq!(max_paid, quoted);
+    assert_eq!(ctx.stream.get_stream(&max_stream).withdrawn, quoted);
+    assert_eq!(ctx.stream.get_stream(&explicit_stream).withdrawn, quoted);
+    assert_eq!(ctx.vault.balance_of_stream(&max_stream), AMOUNT - quoted);
+    assert_eq!(ctx.vault.balance_of_stream(&explicit_stream), AMOUNT - quoted);
 }
 
 #[test]
@@ -2435,72 +2507,60 @@ fn test_counts_stay_isolated_when_one_wallet_has_both_roles() {
 }
 
 #[test]
-fn test_getters_match_streaming_formula_at_known_checkpoints() {
+fn test_max_withdrawals_at_different_ledgers_claim_only_new_amount() {
     let ctx = setup();
     let id = create_default_stream(&ctx, true);
-    for (ledger, expected) in [(START + 100, AMOUNT / 10), (START + 500, AMOUNT / 2), (END, AMOUNT)] {
-        set_ledger(&ctx, ledger);
-        assert_eq!(ctx.stream.streamed_amount(&id), expected);
-        assert_eq!(ctx.stream.withdrawable_amount(&id), expected);
-    }
-}
-
-#[test]
-fn test_overlapping_schedules_from_same_sender_are_independent() {
-    let ctx = setup();
-    let first = create_default_stream(&ctx, true);
-    let second = ctx.stream.create_stream(
-        &ctx.sender,
-        &ctx.recipient,
-        &ctx.token_address,
-        &AMOUNT,
-        &(START + 100),
-        &(END + 100),
-        &(START + 100),
-        &true,
-    );
+    set_ledger(&ctx, START + 250);
+    assert_eq!(ctx.stream.withdraw_max(&ctx.recipient, &id), AMOUNT / 4);
     set_ledger(&ctx, START + 500);
-    assert_eq!(ctx.stream.streamed_amount(&first), AMOUNT / 2);
-    assert_eq!(ctx.stream.streamed_amount(&second), AMOUNT * 4 / 10);
-    assert_eq!(ctx.stream.get_stream(&first).start_ledger, START);
-    assert_eq!(ctx.stream.get_stream(&second).start_ledger, START + 100);
+    assert_eq!(ctx.stream.withdraw_max(&ctx.recipient, &id), AMOUNT / 4);
+    assert_eq!(ctx.token.balance(&ctx.recipient), AMOUNT / 2);
+    assert_eq!(ctx.stream.get_stream(&id).withdrawn, AMOUNT / 2);
 }
 
 #[test]
-fn test_created_stream_preserves_public_input_fields() {
-    let ctx = setup();
-    let amount = 765_432i128;
-    let start = START + 5;
-    let end = END + 20;
-    let cliff = START + 50;
-    let id = ctx.stream.create_stream(
-        &ctx.sender, &ctx.recipient, &ctx.token_address, &amount, &start, &end, &cliff, &true,
-    );
-    let record = ctx.stream.get_stream(&id);
-    assert_eq!(record.sender, ctx.sender);
-    assert_eq!(record.recipient, ctx.recipient);
-    assert_eq!(record.token, ctx.token_address);
-    assert_eq!(record.total_amount, amount);
-    assert_eq!(record.withdrawn, 0);
-    assert_eq!(record.start_ledger, start);
-    assert_eq!(record.end_ledger, end);
-    assert_eq!(record.cliff_ledger, cliff);
-}
-
-#[test]
-fn test_lifecycle_status_tracks_ledgers_and_keeps_withdrawn_total() {
+fn test_partial_withdrawal_reads_match_at_same_ledger() {
     let ctx = setup();
     let id = create_default_stream(&ctx, true);
-    set_ledger(&ctx, START - 1);
-    assert_eq!(ctx.stream.get_status(&id), StreamStatus::Pending);
-    assert_eq!(ctx.stream.get_stream(&id).withdrawn, 0);
-    set_ledger(&ctx, START + 200);
-    assert_eq!(ctx.stream.get_status(&id), StreamStatus::Active);
-    assert_eq!(ctx.stream.streamed_amount(&id), AMOUNT / 5);
-    set_ledger(&ctx, START + 500);
+    set_ledger(&ctx, START + 400);
     ctx.stream.withdraw(&ctx.recipient, &id, &(AMOUNT / 10));
-    assert_eq!(ctx.stream.get_stream(&id).withdrawn, AMOUNT / 10);
+    let record = ctx.stream.get_stream(&id);
+    let streamed = ctx.stream.streamed_amount(&id);
+    let remaining = ctx.stream.withdrawable_amount(&id);
+    assert_eq!(record.withdrawn, AMOUNT / 10);
+    assert_eq!(streamed, AMOUNT * 4 / 10);
+    assert_eq!(remaining, streamed - record.withdrawn);
+}
+
+#[test]
+fn test_completed_stream_max_withdraws_final_single_unit() {
+    let ctx = setup();
+    let total = 1_001i128;
+    let id = ctx.stream.create_stream(
+        &ctx.sender, &ctx.recipient, &ctx.token_address, &total, &START, &END, &CLIFF, &true,
+    );
     set_ledger(&ctx, END);
-    assert_eq!(ctx.stream.get_status(&id), StreamStatus::Completed);
-    assert_eq!(ctx.stream.get_stream(&id).withdrawn, AMOUNT / 10);
+    ctx.stream.withdraw(&ctx.recipient, &id, &333);
+    ctx.stream.withdraw(&ctx.recipient, &id, &333);
+    ctx.stream.withdraw(&ctx.recipient, &id, &334);
+    assert_eq!(ctx.stream.withdrawable_amount(&id), 1);
+    assert_eq!(ctx.stream.withdraw_max(&ctx.recipient, &id), 1);
+    assert_eq!(ctx.stream.get_stream(&id).withdrawn, total);
+    assert_eq!(ctx.vault.balance_of_stream(&id), 0);
+}
+
+#[test]
+fn test_cancelling_one_stream_preserves_another_for_same_sender() {
+    let ctx = setup();
+    let cancelled = create_default_stream(&ctx, true);
+    let preserved = create_default_stream(&ctx, true);
+    set_ledger(&ctx, START + 400);
+    let before = ctx.stream.get_stream(&preserved);
+    let streamed_before = ctx.stream.streamed_amount(&preserved);
+    let withdrawable_before = ctx.stream.withdrawable_amount(&preserved);
+    ctx.stream.cancel_stream(&ctx.sender, &cancelled);
+    assert_eq!(ctx.stream.get_stream(&preserved), before);
+    assert_eq!(ctx.stream.streamed_amount(&preserved), streamed_before);
+    assert_eq!(ctx.stream.withdrawable_amount(&preserved), withdrawable_before);
+    assert_eq!(ctx.vault.balance_of_stream(&preserved), AMOUNT);
 }

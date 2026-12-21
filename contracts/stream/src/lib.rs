@@ -405,6 +405,21 @@ impl StreamContract {
 
     /// A page of stream ids created by `sender`, starting at `offset`.
     ///
+    /// # Ordering
+    ///
+    /// Results are returned in **creation order (oldest first, ascending
+    /// `stream_id`)**: each `create_stream` appends the newly allocated,
+    /// monotonically increasing id to `sender`'s index list. Streams are never
+    /// removed from this list (even after completion or cancellation), so
+    /// offsets and relative ordering remain stable across calls.
+    ///
+    /// # Pagination
+    ///
+    /// Pair with [`Self::sender_stream_count`] to determine the total number
+    /// of entries available to paginate. An `offset` at or past that count
+    /// returns an empty page; `offset + limit` saturates at the end of the
+    /// list.
+    ///
     /// # Errors
     ///
     /// - `StreamError::InvalidPageSize`: `limit` is zero or greater than `MAX_PAGE_SIZE`.
@@ -421,7 +436,22 @@ impl StreamContract {
         Ok(paginate(&all, offset, limit))
     }
 
-    /// A page of stream ids received by `recipient`, starting at `offset`.
+    /// A page of streams received by `recipient`, starting at `offset`.
+    ///
+    /// # Ordering
+    ///
+    /// Results are returned in **creation order (oldest first, ascending
+    /// `stream_id`)**: each `create_stream` appends the newly allocated,
+    /// monotonically increasing id to `recipient`'s index list. Streams are
+    /// never removed from this list (even after completion or cancellation),
+    /// so offsets and relative ordering remain stable across calls.
+    ///
+    /// # Pagination
+    ///
+    /// Pair with [`Self::recipient_stream_count`] to determine the total
+    /// number of entries available to paginate. An `offset` at or past that
+    /// count returns an empty page; `offset + limit` saturates at the end of
+    /// the list.
     ///
     /// # Errors
     ///
