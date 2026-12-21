@@ -3,6 +3,8 @@
 # Re-checks an existing deployment recorded in deployments/<network>.json.
 # Runs the same four checks as scripts/deploy.sh, using read-only contract
 # calls, so anyone can verify the wiring later. Exits non-zero on any mismatch.
+# A record that is not valid JSON, or lacks admin or a contract id, fails with
+# a message naming the problem before any contract call is made.
 #
 # Requirements:
 #   - the `stellar` CLI (https://developer.stellar.org/docs/tools/cli)
@@ -59,6 +61,26 @@ command -v jq >/dev/null 2>&1 \
 RECORD="deployments/$NETWORK.json"
 [ -f "$RECORD" ] || die "no deployment record at $RECORD. Deploy first with scripts/deploy.sh"
 
+# Validate the record before any contract call, so a malformed file or a
+# missing id fails here with a clear message and never reaches the network.
+if ! PARSE_ERROR="$(jq empty "$RECORD" 2>&1)"; then
+  die "deployment record $RECORD is not valid JSON: $PARSE_ERROR"
+fi
+[ "$(jq -r 'type' "$RECORD")" = "object" ] \
+  || die "deployment record $RECORD must be a JSON object"
+
+# Prints nothing and fails the script if a required field is absent or empty.
+require_field() {
+  local path="$1" value
+  value="$(jq -r "$path // empty" "$RECORD" 2>/dev/null)" || value=""
+  [ -n "$value" ] || die "deployment record $RECORD is missing required field '$path'"
+}
+
+require_field '.admin'
+require_field '.contracts.vault.id'
+require_field '.contracts.stream.id'
+require_field '.contracts.registry.id'
+
 ADMIN="$(jq -r '.admin' "$RECORD")"
 VAULT_ID="$(jq -r '.contracts.vault.id' "$RECORD")"
 STREAM_ID="$(jq -r '.contracts.stream.id' "$RECORD")"
@@ -86,7 +108,13 @@ check() {
     [ "$JSON" -eq 1 ] || echo "ok: $what"
   else
     status="failed"
-    echo "MISMATCH: $what is '$actual', expected '$expected'" >&2
+    # Name both the observed and the expected value. An empty observed value
+    # usually means the call failed, so say that instead of showing ''.
+    if [ -z "$actual" ]; then
+      echo "MISMATCH: $what returned no value, expected '$expected'" >&2
+    else
+      echo "MISMATCH: $what is '$actual', expected '$expected'" >&2
+    fi
     FAILURES=$((FAILURES + 1))
   fi
   CHECKS="$(jq -c --arg name "$what" --arg status "$status" \
