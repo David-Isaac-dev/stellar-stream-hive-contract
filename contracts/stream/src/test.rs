@@ -205,12 +205,7 @@ fn contract_events(
     env: &Env,
     contract: &Address,
 ) -> std::vec::Vec<soroban_sdk::xdr::ContractEvent> {
-    use soroban_sdk::testutils::Events as _;
-    env.events()
-        .all()
-        .filter_by_contract(contract)
-        .events()
-        .to_vec()
+    crate::events::test_helpers::events_for_contract(env, contract)
 }
 
 #[test]
